@@ -131,8 +131,8 @@ if result["verdict"] == "block":
 ```
 
 **Vendored.** The package is one folder with no dependencies, so a tool that cannot install
-packages can copy `agentgate/` in at a pinned commit. Ledgered does this, and keeps its own
-storage and approvals around it.
+packages can copy `agentgate/` in at a pinned commit and keep its own storage and approvals
+around it. Record the commit and a hash of each file, so an edit made in place is noticed.
 
 ## Lifting a block
 
@@ -228,12 +228,6 @@ python3 corpus/evaluate.py                 # exits 1 if any verdict drifted from
 
 To add a rule: add a corpus case for the attack and one for the nearest harmless change, add
 the rule to `RULES` in `agentgate/gate.py`, then make both cases pass.
-
-## Where it came from
-
-agent-gate was extracted from [Ledgered](https://ledgered.me), which records the provenance of
-code written by agents. Inside Ledgered the same checks write to a signed ledger and overrides
-are ledger entries; here they need nothing but git.
 
 ## Licence
 
