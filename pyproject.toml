@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-gate"
-version = "0.1.0"
+version = "0.2.0"
 description = "A merge gate for the files that decide what coding agents may do."
 readme = "README.md"
 license = { text = "Apache-2.0" }

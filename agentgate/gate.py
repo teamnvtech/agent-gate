@@ -17,7 +17,7 @@ import sys
 from datetime import datetime, timezone
 
 from . import __version__, config, workflows
-from .findings import finding, is_blocking, order
+from .findings import finding, is_blocking, order, visible
 
 OVERRIDES = ".agent-gate.json"
 
@@ -51,6 +51,16 @@ RULES = {
     "sandbox-exclusion-added": ("observed", "one more command runs outside the sandbox"),
     "config-unparseable": ("observed", "a settings file is not valid JSON, so none of its rules apply"),
     "hidden-unicode": ("observed", "an invisible character in a file a model reads as instructions"),
+    "hook-removed": ("observed", "a hook was removed; advises, because the hook may have been a guard"),
+    "hook-matcher-changed": ("observed", "a hook's matcher changed, so it fires on different tool calls"),
+    "hooks-disabled": ("observed", "disableAllHooks is set"),
+    "hook-target-changed": ("observed", "a repository script that a hook runs changed"),
+    "mcp-target-changed": ("observed", "a repository program that an MCP server starts changed"),
+    "plugin-enabled": ("observed", "a plugin was enabled; its hooks, servers and commands come with it"),
+    "marketplace-changed": ("observed", "a plugin marketplace was added or changed"),
+    "config-symlink": ("observed", "a symbolic link stands where agent config is read"),
+    "unreadable-line": ("observed", "a line too long to read in full"),
+    "gate-workflow-changed": ("observed", "the workflow that runs agent-gate changed or was deleted"),
     "override-file-changed": ("observed", ".agent-gate.json changed; it takes effect only once merged"),
     "ci-skip-permissions": ("observed", "a workflow line carries a flag that turns every permission check off"),
     "bypass-permissions-set": ("observed", "scan only: defaultMode is bypassPermissions"),
@@ -120,10 +130,15 @@ def resolve_base(repo, head, explicit=None, env=None):
     tip = head or "HEAD"
     # On a pull request, Actions checks out a merge commit whose first parent is the base
     # branch as it is now. Comparing against that parent is exactly "what merging would change".
-    if str(env.get("GITHUB_EVENT_NAME", "")).startswith("pull_request") and tip == "HEAD":
+    # Only when HEAD is the commit GitHub itself made for this pull request (GITHUB_SHA on
+    # refs/pull/N/merge). A workflow that checks out the pull request's own head instead would
+    # otherwise let its author pick the base, by making the tip a merge commit of their own.
+    if (str(env.get("GITHUB_EVENT_NAME", "")).startswith("pull_request") and tip == "HEAD"
+            and re.match(r"^refs/pull/\d+/merge$", str(env.get("GITHUB_REF", "")))):
         rc, out = repo.text(["rev-list", "--parents", "-n", "1", "HEAD"])
-        if rc == 0 and len(out.split()) == 3:
-            return out.split()[1]
+        parts = out.split()
+        if rc == 0 and len(parts) == 3 and parts[0] == env.get("GITHUB_SHA"):
+            return parts[1]
     cands = ["origin/" + env["GITHUB_BASE_REF"]] if env.get("GITHUB_BASE_REF") else []
     for cand in cands + ["origin/main", "origin/master", "main", "master"]:
         rc, mb = repo.text(["merge-base", cand, tip])
@@ -139,6 +154,12 @@ def check(repo, base, head=None, today=None):
     if repo.read(OVERRIDES, base) != repo.read(OVERRIDES, head):
         findings.append(finding("override-file-changed", "%s changed: it lifts nothing until it is merged" % OVERRIDES,
                                 "medium", "observed", OVERRIDES))
+    # The workflow that runs this gate is part of the gate.
+    for p in (p for p in repo.files(base) if workflows.is_workflow(p)):
+        was = repo.read(p, base) or b""
+        if re.search(rb"agent-?gate", was, re.I) and repo.read(p, head) != was:
+            findings.append(finding("gate-workflow-changed", "the workflow that runs agent-gate was %s"
+                                    % ("changed" if repo.read(p, head) is not None else "deleted"), "high", "observed", p))
     overrides, notes = load_overrides(repo, base, today)
     blocks, lifted, advise = [], [], []
     for f in order(findings):
@@ -166,7 +187,7 @@ def scan(repo, ref=None):
 # ------------------------------------------------------------------ output
 
 def _where(f):
-    return "%s%s" % (f["path"], ":%d" % f["line"] if f["line"] else "")
+    return "%s%s" % (visible(f["path"]), ":%d" % f["line"] if f["line"] else "")
 
 
 def render_text(r, out):
