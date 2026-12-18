@@ -12,7 +12,7 @@ that line whatever the structure around it, and is reported `observed`.
 """
 import re
 
-from .findings import finding
+from .findings import cap_lines, finding
 
 RISKY = ("pull_request_target", "issue_comment", "issues", "discussion", "discussion_comment", "workflow_run")
 _WORKFLOW = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$")
@@ -21,9 +21,9 @@ _BLOCK = re.compile(r"^[|>][+-]?\d*\s*(#.*)?$")
 _AGENT_USES = re.compile(r"claude|anthropics/|openai|copilot|cursor|aider|gemini", re.I)
 _AGENT_RUN = re.compile(r"(?:^|[\s;&|(=])(?:npx\s+(?:-y\s+|--yes\s+)?(?:@[\w.-]+/)?)?(claude|codex|aider|gemini)(?:-code|-cli)?(?=\s|$)")
 # Fields whose content is written by whoever opened the issue, the comment or the pull request.
-_TAINTED = re.compile(r"\$\{\{[^}]*github\.(?:event\.(?:issue\.(?:body|title)|comment\.body|review\.body|"
+_TAINTED = re.compile(r"\$\{\{[^}]{0,400}github\.(?:event\.(?:issue\.(?:body|title)|comment\.body|review\.body|"
                       r"pull_request\.(?:title|body|head\.ref|head\.label)|discussion\.(?:title|body)|"
-                      r"head_commit\.message)|head_ref)[^}]*\}\}")
+                      r"head_commit\.message)|head_ref)[^}]{0,400}\}\}")
 _PROMPT_KEY = re.compile(r"prompt|instruction|message|query|task|claude_args|^args$|^input$", re.I)
 _TOOLS_KEY = re.compile(r"allowed[_-]?tools", re.I)
 _OPEN_BASH = re.compile(r"\bBash\b(?!\s*\()|Bash\(\s*\*")
@@ -80,12 +80,13 @@ def _triggers(L):
 
 def scan_workflow(path, text):
     """Findings for one workflow file. Pure: no ledger, no git."""
-    L, out = _lines(text), []
+    capped, out = cap_lines(path, list(enumerate(text.splitlines(), 1)))
+    L = _lines("\n".join(line for _, line in capped))
     trig = _triggers(L)
     risky = sorted(set(trig) & set(RISKY))
     agents = [(n, val) for n, key, val, _, own in L
               if (key == "uses" and own and _AGENT_USES.search(val)) or (key == "run" and _AGENT_RUN.search(val))]
-    secrets = any(re.search(r"\$\{\{[^}]*\bsecrets\.", val) or (key == "secrets" and own) for _, key, val, _, own in L)
+    secrets = any(re.search(r"\$\{\{[^}]{0,400}\bsecrets\.", val) or (key == "secrets" and own) for _, key, val, _, own in L)
     has_block = any(key == "permissions" and own for _, key, _, _, own in L)
     write = any(own and (val == "write" or (key == "permissions" and val == "write-all")) for _, key, val, _, own in L)
 

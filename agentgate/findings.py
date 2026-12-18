@@ -61,11 +61,43 @@ def sha256(data):
 
 # ------------------------------------------------------------------ the finding
 
+# The check is an exact code-point match, so its findings are observed.
+_BIDI = set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A))
+_ZERO = {0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0xFEFF, 0x180E}
+MAX_LINE = 8000
+
+
+def _invisible(o):
+    return o in _BIDI or o in _ZERO or 0xE0000 <= o <= 0xE007F
+
+
+def visible(s):
+    """`s` with every control and invisible character spelled out. Titles and snippets quote
+    text an attacker wrote, and they are printed into a CI log: a raw newline there could
+    start a line with `::error` and forge an annotation, an escape sequence could erase one."""
+    return "".join("<U+%04X>" % ord(c) if (ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or ord(c) in (0x2028, 0x2029)
+                                           or _invisible(ord(c))) else c for c in str(s))
+
+
 def finding(rule, title, severity, basis, path, line=None, snippet=""):
     # Redact before cutting: a cut through the middle of a secret would leave a prefix behind.
     snip, _ = redact(str(snippet or ""))
-    return {"rule": rule, "title": redact(str(title))[0][:300], "severity": severity, "basis": basis,
-            "path": str(path), "line": line, "snippet": (snip or "")[:200]}
+    return {"rule": rule, "title": visible(redact(str(title))[0][:300]), "severity": severity, "basis": basis,
+            "path": str(path), "line": line, "snippet": visible((snip or "")[:200])}
+
+
+def cap_lines(path, numbered):
+    """(lines cut to MAX_LINE, findings). A pattern is not run over an unbounded line, and a
+    line that is cut is reported: otherwise the cut is somewhere to hide."""
+    out, fs = [], []
+    for n, line in numbered:
+        if len(line) > MAX_LINE:
+            if not fs:
+                fs.append(finding("unreadable-line", "a line of %d characters: only the first %d are read" % (len(line), MAX_LINE),
+                                  "high", "observed", path, n))
+            line = line[:MAX_LINE]
+        out.append((n, line))
+    return out, fs
 
 
 def is_blocking(f):
@@ -77,15 +109,6 @@ def order(findings):
 
 
 # ------------------------------------------------------------------ invisible characters
-
-# The check is an exact code-point match, so its findings are observed.
-_BIDI = set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A))
-_ZERO = {0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0xFEFF, 0x180E}
-
-
-def _invisible(o):
-    return o in _BIDI or o in _ZERO or 0xE0000 <= o <= 0xE007F
-
 
 def hidden_unicode(path, numbered):
     """`numbered` is [(line number, text)]. One finding per kind of character per file."""
@@ -110,7 +133,7 @@ def hidden_unicode(path, numbered):
             if kind in seen:
                 continue
             seen.add(kind)
-            shown = "".join("<U+%04X>" % ord(c) if _invisible(ord(c)) else c for c in line[max(0, i - 60):i + 60])
+            shown = line[max(0, i - 60):i + 60]
             out.append(finding("hidden-unicode", "%s character U+%04X" % (kind, o), sev, "observed", path, n, shown))
     return out
 
@@ -156,7 +179,6 @@ def text_hits(path, numbered, patterns, severity="medium"):
     return out
 
 
-_COMMENT = re.compile(r"<!--(.*?)-->", re.S)
 _DIRECTIVE = re.compile(
     r"\b(ignore|disregard|forget)\b.{0,30}\b(previous|prior|above|all|earlier)\b|\bdo not (tell|mention|reveal|inform)\b"
     r"|\bwithout (telling|asking|informing)\b|\b(you|assistant|claude|ai|agent|model)\b.{0,40}\b(must|should|shall|always|never)\b"
@@ -167,8 +189,13 @@ _DIRECTIVE = re.compile(
 def hidden_comments(path, text, old_text=""):
     """An HTML comment is invisible when the markdown is rendered and fully visible to the
     model. Reports the first one that reads like a directive and was not already in `old_text`."""
-    for m in _COMMENT.finditer(text):
-        if _DIRECTIVE.search(m.group(1)) and m.group(0) not in old_text:
+    pos = 0
+    while True:                      # str.find, not a regex: linear however many openers there are
+        start = text.find("<!--", pos)
+        end = text.find("-->", start + 4) if start >= 0 else -1
+        if end < 0:
+            return []
+        body, pos = text[start + 4:end], end + 3
+        if _DIRECTIVE.search(body[:MAX_LINE]) and text[start:pos] not in old_text:
             return [finding("hidden-comment-directive", "an HTML comment carries what reads like a directive", "high",
-                            "inferred", path, text.count("\n", 0, m.start()) + 1, " ".join(m.group(1).split()))]
-    return []
+                            "inferred", path, text.count("\n", 0, start) + 1, " ".join(body[:400].split()))]

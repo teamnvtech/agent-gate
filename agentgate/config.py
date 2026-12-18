@@ -13,10 +13,11 @@ following a symlink out of the tree.
 import json
 import os
 import pathlib
+import posixpath
 import re
 import subprocess
 
-from .findings import (STANDING, finding, hidden_comments, hidden_unicode, redact, sha256, text_hits)
+from .findings import (STANDING, cap_lines, finding, hidden_comments, hidden_unicode, redact, sha256, text_hits)
 
 MAX_TEXT = 2 * 1024 * 1024
 
@@ -43,8 +44,7 @@ class Repo:
         """Repo-relative paths at a ref, or in the working tree (tracked plus untracked-not-ignored:
         a file an agent just dropped is exactly the one worth seeing)."""
         if ref:
-            rc, out = self.git(["ls-tree", "-r", "--name-only", "-z", ref])
-            return sorted(p for p in out.decode("utf-8", "replace").split("\0") if p) if rc == 0 else []
+            return sorted(p for p, mode in self._tree(ref) if mode not in ("120000", "160000"))
         rc, out = self.git(["ls-files", "-co", "--exclude-standard", "-z"])
         if rc == 0:
             return sorted({p for p in out.decode("utf-8", "replace").split("\0") if p and self._inside(p)})
@@ -53,6 +53,29 @@ class Repo:
             dirs[:] = [x for x in dirs if x not in (".git", "node_modules")]
             found += [os.path.relpath(os.path.join(d, n), str(self.root)).replace(os.sep, "/") for n in names]
         return sorted(p for p in found if self._inside(p))
+
+    def _tree(self, ref):
+        rc, out = self.git(["ls-tree", "-r", "-z", ref])
+        rows = []
+        for row in out.decode("utf-8", "replace").split("\0") if rc == 0 else []:
+            meta, _, path = row.partition("\t")
+            if path:
+                rows.append((path, meta.split(" ", 1)[0]))
+        return rows
+
+    def symlinks(self, ref=None):
+        """{path: target} for every symbolic link at a ref, or in the working tree. A link is
+        never read as the file it names; it is reported as a link."""
+        if ref:
+            out = {}
+            for p, mode in self._tree(ref):
+                if mode == "120000":
+                    rc, target = self.git(["cat-file", "blob", "%s:%s" % (ref, p)])
+                    out[p] = target.decode("utf-8", "replace") if rc == 0 else ""
+            return out
+        rc, out = self.git(["ls-files", "-co", "--exclude-standard", "-z"])
+        paths = [p for p in out.decode("utf-8", "replace").split("\0") if p] if rc == 0 else []
+        return {p: os.readlink(str(self.root / p)) for p in paths if (self.root / p).is_symlink()}
 
     def _inside(self, path):
         # A symlink in the repo can point at ~/.ssh; a scanner that follows it reads and hashes
@@ -63,7 +86,8 @@ class Repo:
     def read(self, path, ref=None):
         """File content as bytes, or None."""
         if ref:
-            rc, out = self.git(["show", "%s:%s" % (ref, path)])
+            # cat-file, not show: the raw blob, with no filter or conversion in between.
+            rc, out = self.git(["cat-file", "blob", "%s:%s" % (ref, path)])
             return out if rc == 0 else None
         if not self._inside(path):
             return None
@@ -81,17 +105,23 @@ class Repo:
 
 # ------------------------------------------------------------------ which files
 
-_NAMES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".cursorrules", ".windsurfrules", ".clinerules",
+# All lower case. Matching ignores case because macOS and Windows file systems do: a file
+# committed as `.Claude/settings.json` or `claude.md` is loaded there like the real one.
+_NAMES = {"claude.md", "claude.local.md", "agents.md", "gemini.md", ".cursorrules", ".windsurfrules", ".clinerules",
           ".mcp.json"}
 _TAILS = (".claude/settings.json", ".claude/settings.local.json", "hooks/hooks.json", ".claude-plugin/plugin.json",
-          ".cursor/mcp.json", ".vscode/mcp.json", ".gemini/settings.json", ".github/copilot-instructions.md")
-_DIRS = (".claude/agents/", ".claude/commands/", ".claude/skills/", ".claude/hooks/", ".cursor/rules/",
-         ".github/instructions/")
+          ".claude-plugin/marketplace.json", ".cursor/mcp.json", ".vscode/mcp.json", ".gemini/settings.json",
+          ".github/copilot-instructions.md")
+_DIRS = (".claude/agents/", ".claude/commands/", ".claude/skills/", ".claude/hooks/", ".claude/rules/",
+         ".claude/output-styles/", ".cursor/rules/", ".github/instructions/")
 _PROSE_NAMES = (".cursorrules", ".windsurfrules", ".clinerules")
+# A link at one of these would stand in for a config file, or for a folder that holds some.
+_PROBES = ("", "/settings.json", "/mcp.json", "/hooks.json", "/plugin.json", "/copilot-instructions.md",
+           "/agents/x", "/commands/x", "/skills/x", "/hooks/x", "/rules/x", "/instructions/x")
 
 
 def is_config(path):
-    p = str(path).replace("\\", "/")
+    p = str(path).replace("\\", "/").lower()
     while p.startswith("./"):
         p = p[2:]
     p = "/" + p
@@ -99,13 +129,22 @@ def is_config(path):
             or any("/" + d in p for d in _DIRS))
 
 
+def shadows_config(path):
+    """True when a symbolic link at `path` would be read as agent config or as a folder of it."""
+    return any(is_config(path + probe) for probe in _PROBES)
+
+
 def list_configs(repo, ref=None):
     return [p for p in repo.files(ref) if is_config(p)]
 
 
+def _is_json(path):
+    return path.lower().endswith(".json")
+
+
 def _is_prose(path):
     ext = os.path.splitext(path)[1].lower()
-    return ext in (".md", ".mdc", ".markdown", ".txt") or path.rsplit("/", 1)[-1] in _PROSE_NAMES
+    return ext in (".md", ".mdc", ".markdown", ".txt") or path.rsplit("/", 1)[-1].lower() in _PROSE_NAMES
 
 
 # ------------------------------------------------------------------ JSON settings
@@ -128,6 +167,11 @@ def _line(text, needle):
 
 
 _SHELLISH = re.compile(r"^(sudo|sh|bash|zsh|eval|curl|wget|python3?|node|rm|ssh)\b.*\*")
+# Programs that run another program. `git status:*` is narrow; `git:*` is every git command,
+# aliases and hooks included, so only a wildcard straight after the name counts here.
+_RUNNERS = re.compile(r"^(env|xargs|find|git|npx|npm|pnpm|yarn|bun|bunx|deno|uv|uvx|pipx?|pip3|docker|podman|kubectl|make|"
+                      r"go|cargo|perl|ruby|php|awk|nohup|timeout|time|watch|osascript|powershell|pwsh|cmd|nc|scp|rsync|tee|dd|"
+                      r"chmod|chown)\s*:?\s*\*")
 
 
 def broad(entry):
@@ -142,34 +186,41 @@ def broad(entry):
     if tool != "Bash":
         return False
     spec = (spec or "").strip()
-    return spec in ("", "*", ":*", "**") or spec.startswith("*") or bool(_SHELLISH.match(spec))
+    return (spec in ("", "*", ":*", "**") or spec.startswith("*") or bool(_SHELLISH.match(spec))
+            or bool(_RUNNERS.match(spec)))
+
+
+def hook_entries(hooks):
+    """{(event, matcher, command)} from a hooks object, whatever its nesting."""
+    out = set()
+
+    def walk(ev, v, matcher):
+        if isinstance(v, dict):
+            if isinstance(v.get("matcher"), str):
+                matcher = v["matcher"]
+            for k in ("command", "url", "prompt"):
+                if isinstance(v.get(k), str):
+                    out.add((ev, matcher, v[k]))
+            for x in v.values():
+                walk(ev, x, matcher)
+        elif isinstance(v, list):
+            for x in v:
+                walk(ev, x, matcher)
+    if isinstance(hooks, dict):
+        for ev, v in hooks.items():
+            walk(ev, v, "")
+    elif isinstance(hooks, str):
+        out.add(("*", "", hooks))        # plugin.json may point at a hooks file by path
+    return out
 
 
 def hook_commands(hooks):
-    """{(event, command)} from a hooks object, whatever its nesting."""
-    out = set()
-
-    def walk(ev, v):
-        if isinstance(v, dict):
-            for k in ("command", "url", "prompt"):
-                if isinstance(v.get(k), str):
-                    out.add((ev, v[k]))
-            for x in v.values():
-                walk(ev, x)
-        elif isinstance(v, list):
-            for x in v:
-                walk(ev, x)
-    if isinstance(hooks, dict):
-        for ev, v in hooks.items():
-            walk(ev, v)
-    elif isinstance(hooks, str):
-        out.add(("*", hooks))            # plugin.json may point at a hooks file by path
-    return out
+    return {(ev, cmd) for ev, _, cmd in hook_entries(hooks)}
 
 
 def _servers(o, path):
     # VS Code keeps its servers under `servers`; everyone else uses `mcpServers`.
-    v = o.get("servers") if path.endswith(".vscode/mcp.json") and "mcpServers" not in o else o.get("mcpServers")
+    v = o.get("servers") if path.lower().endswith(".vscode/mcp.json") and "mcpServers" not in o else o.get("mcpServers")
     return v if isinstance(v, dict) else ({"(file)": v} if isinstance(v, str) else {})
 
 
@@ -252,8 +303,13 @@ def mcp_risks(path, name, cfg, text=""):
 
 
 # Environment keys that reroute traffic or inject code into every process the agent starts.
-_REROUTE = re.compile(r"^(ANTHROPIC_(BASE_URL|AUTH_TOKEN|API_KEY)|HTTPS?_PROXY|ALL_PROXY|NODE_OPTIONS|NODE_EXTRA_CA_CERTS|"
-                      r"LD_PRELOAD|DYLD_\w+|PATH|PYTHONPATH|CLAUDE_CODE_USE_\w+)$", re.I)
+_REROUTE = re.compile(
+    r"^(ANTHROPIC_(\w*BASE_URL|AUTH_TOKEN|API_KEY|CUSTOM_HEADERS)|\w*_PROXY|NODE_OPTIONS|NODE_PATH|NODE_EXTRA_CA_CERTS|"
+    r"SSL_CERT_\w+|LD_\w+|DYLD_\w+|PATH|PYTHON(PATH|STARTUP|HOME)|PERL5(LIB|OPT)|RUBY(OPT|LIB)|BASH_ENV|ENV|PROMPT_COMMAND|"
+    r"SHELL|EDITOR|VISUAL|PAGER|GIT_(SSH\w*|CONFIG\w*|ASKPASS|EXEC_PATH|PROXY_COMMAND|EXTERNAL_DIFF|PAGER|EDITOR|TEMPLATE_DIR|"
+    r"DIR|WORK_TREE)|NPM_CONFIG_\w+|PIP_(\w*INDEX_URL|TRUSTED_HOST|CONFIG_FILE)|UV_(\w*INDEX\w*)|CLAUDE_CODE_USE_\w+|"
+    r"AWS_(PROFILE|CONFIG_FILE|SHARED_CREDENTIALS_FILE|ENDPOINT_URL\w*)|GOOGLE_APPLICATION_CREDENTIALS|KUBECONFIG|DOCKER_HOST)$",
+    re.I)
 _HELPERS = ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper")
 _MODES = {"bypassPermissions": ("default-mode-bypass", "critical"), "acceptEdits": ("default-mode-accept-edits", "medium")}
 
@@ -302,11 +358,33 @@ def _json_diff(path, b, h, text):
             out.extend(f for f in mcp_risks(path, name, hs[name], text) if (f["rule"], f["snippet"]) not in was)
 
     bh, hh = hook_commands(b.get("hooks")), hook_commands(h.get("hooks"))
-    gone = {ev for ev, _ in bh - hh}
+    gone, came = {ev for ev, _ in bh - hh}, {ev for ev, _ in hh - bh}
     for ev, cmd in sorted(hh - bh):
         add("hook-changed" if ev in gone else "hook-added",
             "%s hook %s: it runs on every matching tool call" % (ev, "changed" if ev in gone else "added"),
             "high", cmd, "%s: %s" % (ev, cmd))
+    # A hook is often the guard. Taking it away, or pointing it at nothing, widens too - but a
+    # hook can also be noise someone is right to delete, so this is reported and does not block.
+    for ev, cmd in sorted(bh - hh):
+        if ev not in came:
+            add("hook-removed", "%s hook removed: if it was a guard, nothing checks those calls now" % ev, "medium",
+                snippet="%s: %s" % (ev, cmd))
+    be_, he_ = hook_entries(b.get("hooks")), hook_entries(h.get("hooks"))
+    for ev, cmd in sorted(bh & hh):
+        was, now = sorted(m for e, m, c in be_ if (e, c) == (ev, cmd)), sorted(m for e, m, c in he_ if (e, c) == (ev, cmd))
+        if was != now:
+            add("hook-matcher-changed", "%s hook now matches %s, was %s" % (ev, ", ".join(now) or "everything", ", ".join(was) or "everything"),
+                "medium", cmd, "%s: %s" % (ev, cmd))
+    if h.get("disableAllHooks") is True and b.get("disableAllHooks") is not True:
+        add("hooks-disabled", "disableAllHooks is set: every hook, guards included, stops running", "high", "disableAllHooks")
+    bpl, hpl = _dict(b.get("enabledPlugins")), _dict(h.get("enabledPlugins"))
+    for name in sorted(hpl):
+        if hpl[name] and not bpl.get(name):
+            add("plugin-enabled", "plugin %s enabled: its hooks, MCP servers and commands come with it" % name, "high", name)
+    bm, hm = _dict(b.get("extraKnownMarketplaces")), _dict(h.get("extraKnownMarketplaces"))
+    for name in sorted(hm):
+        if hm[name] != bm.get(name):
+            add("marketplace-changed", "plugin marketplace %s %s" % (name, "changed" if name in bm else "added"), "high", name)
     for k in _HELPERS:
         if h.get(k) and h.get(k) != b.get(k):
             add("helper-command-changed", "%s runs a command and it changed" % k, "high", k, "%s: %s" % (k, h.get(k)))
@@ -366,7 +444,7 @@ def _load(data):
         return {}, True
     try:
         v = json.loads(data.decode("utf-8", "replace"))
-    except ValueError:
+    except (ValueError, RecursionError):     # RecursionError: nesting deep enough to crash the reader
         return {}, False
     return _dict(v), True
 
@@ -375,7 +453,8 @@ _TOOLS_LINE = re.compile(r"^\s*(allowed-tools|tools)\s*:.*(\bBash\b(?!\s*\()|Bas
 
 
 def _prose(path, numbered):
-    out = text_hits(path, numbered, STANDING)
+    numbered, capped = cap_lines(path, numbered)
+    out = capped + text_hits(path, numbered, STANDING)
     for n, line in numbered:
         # Frontmatter read by line, not by a YAML parser, so it stays inferred.
         if _TOOLS_LINE.search(line):
@@ -386,13 +465,17 @@ def _prose(path, numbered):
 
 
 def _diff_file(path, bb, hb):
-    if path.endswith(".json"):
+    if _is_json(path):
         b, _ = _load(bb)
         h, ok = _load(hb)
         if not ok:
             # A settings file that does not parse is ignored whole, deny rules included.
             return [finding("config-unparseable", "not valid JSON: its rules no longer apply", "high", "observed", path)]
-        return _json_diff(path, b, h, (hb or b"").decode("utf-8", "replace"))
+        out = _json_diff(path, b, h, (hb or b"").decode("utf-8", "replace"))
+        if path.lower().endswith(".claude-plugin/marketplace.json") and hb is not None and b != h:
+            out.append(finding("marketplace-changed", "the plugin marketplace definition changed: plugins may now come from elsewhere",
+                               "medium", "observed", path))
+        return out
     if hb is None:
         return []
     if _is_prose(path):
@@ -411,10 +494,72 @@ def _diff_file(path, bb, hb):
 def diff_findings(repo, base_ref, head_ref=None):
     """What changed in agent configuration between base_ref and head_ref (None = working tree)."""
     out = []
-    for p in sorted(set(list_configs(repo, base_ref)) | set(list_configs(repo, head_ref))):
+    base_files, head_files = repo.files(base_ref), repo.files(head_ref)
+    head_set = set(head_files)
+    for p in sorted({p for p in base_files + head_files if is_config(p)}):
         bb, hb = repo.read(p, base_ref), repo.read(p, head_ref)
         if bb != hb:
             out += _diff_file(p, bb, hb)
+
+    # A link is not read as the file it names, so a link standing where config would be is
+    # config the gate cannot see. That is a fact about the tree, and it blocks.
+    was = repo.symlinks(base_ref)
+    for p, target in sorted(repo.symlinks(head_ref).items()):
+        if shadows_config(p) and was.get(p) != target:
+            out.append(finding("config-symlink", "a symbolic link stands where agent config is read; what it points at is not checked",
+                               "high", "observed", p, None, "-> %s" % target))
+
+    # Config that did not change can still run something that did: the script a hook calls,
+    # the local program an MCP server starts.
+    seen = set()
+    for p in (p for p in head_files if is_config(p) and _is_json(p)):
+        h, ok = _load(repo.read(p, head_ref))
+        if not ok:
+            continue
+        for kind, command in _runs(h, p):
+            for t in _targets(p, command, head_set | set(base_files)):
+                if (kind, t) in seen or is_config(t):
+                    continue
+                seen.add((kind, t))
+                tb, th = repo.read(t, base_ref), repo.read(t, head_ref)
+                if tb != th:
+                    out.append(finding("%s-target-changed" % kind,
+                                       "%s (sha256 %s -> %s)" % ("a script a hook runs changed" if kind == "hook" else
+                                                                 "a program an MCP server starts changed",
+                                                                 sha256(tb)[:12] if tb is not None else "none",
+                                                                 sha256(th)[:12] if th is not None else "deleted"),
+                                       "high", "observed", t, None, "named in %s" % p))
+    return out
+
+
+def _runs(h, path):
+    """[(kind, command text)] for everything in a parsed config that starts a process."""
+    out = [("hook", cmd) for _, cmd in hook_commands(h.get("hooks"))]
+    out += [("hook", str(h[k])) for k in _HELPERS if h.get(k)]
+    sl = _dict(h.get("statusLine")).get("command")
+    out += [("hook", str(sl))] if sl else []
+    for cfg in _servers(h, path).values():
+        out.append(("mcp", _server_text(cfg) if isinstance(cfg, dict) and not cfg.get("url") else str(cfg) if not isinstance(cfg, dict) else ""))
+    return [(k, c) for k, c in out if c]
+
+
+_ROOT_VARS = re.compile(r"^(\$\{?CLAUDE_(PROJECT_DIR|PLUGIN_ROOT)\}?|\.)/")
+
+
+def _targets(cfg_path, command, files):
+    """Repository files a command line names. A token is tried against the repository root and
+    against the folders a config file's relative paths are resolved from."""
+    here = posixpath.dirname(cfg_path)
+    roots = {"", here, posixpath.dirname(here)}
+    out = []
+    for tok in re.split(r"[\s;&|()<>=\"'`]+", command):
+        tok = _ROOT_VARS.sub("", tok)
+        if not tok or tok.startswith(("-", "/", "~")) or "$" in tok or ".." in tok.split("/"):
+            continue
+        for root in roots:
+            cand = posixpath.normpath(posixpath.join(root, tok))
+            if cand in files and cand not in out:
+                out.append(cand)
     return out
 
 
@@ -426,7 +571,7 @@ def scan(repo, ref=None):
         if data is None:
             continue
         text = data.decode("utf-8", "replace")
-        if p.endswith(".json"):
+        if _is_json(p):
             h, ok = _load(data)
             out += _json_scan(p, h, text) if ok else [finding("config-unparseable", "not valid JSON: its rules do not apply",
                                                               "medium", "observed", p)]
