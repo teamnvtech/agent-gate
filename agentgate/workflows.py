@@ -126,14 +126,19 @@ def is_workflow(path):
     return bool(_WORKFLOW.match(path))
 
 
+def scan_by_file(repo, ref=None):
+    """{path: [findings]} for every workflow at ref (None = working tree)."""
+    out = {}
+    for p in repo.files(ref):
+        data = repo.read(p, ref) if is_workflow(p) else None
+        if data is not None:
+            out[p] = scan_workflow(p, data.decode("utf-8", "replace"))
+    return out
+
+
 def scan(repo, ref=None):
     """Findings across .github/workflows/*.yml|yaml at ref (None = working tree)."""
-    out = []
-    for p in repo.files(ref):
-        text = repo.read_text(p, ref) if is_workflow(p) else None
-        if text is not None:
-            out += scan_workflow(p, text)
-    return out
+    return [f for fs in scan_by_file(repo, ref).values() for f in fs]
 
 
 def diff_findings(repo, base_ref, head_ref=None):

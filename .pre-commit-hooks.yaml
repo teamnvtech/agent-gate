@@ -1,0 +1,7 @@
+- id: agent-gate
+  name: agent-gate
+  description: Stop a commit that widens what coding agents may do.
+  entry: agent-gate check --worktree --base HEAD
+  language: python
+  pass_filenames: false
+  always_run: true
