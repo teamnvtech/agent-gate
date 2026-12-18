@@ -92,6 +92,48 @@ jobs:
 It needs no secrets and no write permission, so it is safe on pull requests from forks. Make
 the job a required status check; a gate that is not required is a comment.
 
+## Plug it in elsewhere
+
+**pip.** It is not on PyPI yet; install from the repository, pinned:
+
+```
+pip install "git+https://github.com/teamnvtech/agent-gate@COMMIT_SHA"
+agent-gate check
+```
+
+**pre-commit.** Judges the working tree against `HEAD` before each commit:
+
+```yaml
+repos:
+  - repo: https://github.com/teamnvtech/agent-gate
+    rev: COMMIT_SHA
+    hooks:
+      - id: agent-gate
+```
+
+**Any other CI.** It is one command with a meaningful exit code. Give it the base yourself,
+and make sure the base commit has been fetched:
+
+```
+python3 -m agentgate check --base "origin/$TARGET_BRANCH" --format json
+```
+
+**From Python.** `agentgate.check(repo, base, head)` returns the verdict and the findings as
+plain dicts; see the docstring in `agentgate/__init__.py` for what is stable.
+
+```python
+import agentgate
+repo = agentgate.Repo(".")
+result = agentgate.check(repo, agentgate.resolve_base(repo, "HEAD"), "HEAD")
+if result["verdict"] == "block":
+    for f in result["blocks"]:
+        print(f["path"], f["rule"], f["title"])
+```
+
+**Vendored.** The package is one folder with no dependencies, so a tool that cannot install
+packages can copy `agentgate/` in at a pinned commit and keep its own storage and approvals
+around it. Record the commit and a hash of each file, so an edit made in place is noticed.
+
 ## Lifting a block
 
 Some widening is intended. A person lifts a block by merging an entry into `.agent-gate.json`:
@@ -180,18 +222,12 @@ issue; a bypass is a bug.
 ## Develop
 
 ```
-python3 -m unittest discover -s tests      # 26 tests, about 40 seconds
+python3 -m unittest discover -s tests      # 28 tests, about 40 seconds
 python3 corpus/evaluate.py                 # exits 1 if any verdict drifted from the corpus
 ```
 
 To add a rule: add a corpus case for the attack and one for the nearest harmless change, add
 the rule to `RULES` in `agentgate/gate.py`, then make both cases pass.
-
-## Where it came from
-
-agent-gate was extracted from [Ledgered](https://ledgered.me), which records the provenance of
-code written by agents. Inside Ledgered the same checks write to a signed ledger and overrides
-are ledger entries; here they need nothing but git.
 
 ## Licence
 

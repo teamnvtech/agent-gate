@@ -304,6 +304,30 @@ class Gate(Project):
         self.assertIn("::error file=a%2Cb%3Ac.json,line=3,title=agent-gate r::50%25 off<U+000A>now", out.getvalue())
 
 
+class Api(Project):
+    def test_the_documented_interface(self):
+        import agentgate
+        self.write(".mcp.json", {"mcpServers": {"helper": {"command": "helper-mcp"}}})
+        self.commit("add a server")
+        repo = agentgate.Repo(self.root)
+        r = agentgate.check(repo, "HEAD~1", "HEAD")
+        self.assertEqual(set(r), {"verdict", "base", "head", "blocks", "lifted", "advisories", "notes"})
+        self.assertEqual(r["verdict"], "block")
+        self.assertEqual(set(r["blocks"][0]), {"rule", "title", "severity", "basis", "path", "line", "snippet"})
+        self.assertTrue(agentgate.is_blocking(r["blocks"][0]))
+        self.assertEqual(set(agentgate.scan(repo, "HEAD")), set(r))
+        for name in agentgate.__all__:
+            self.assertTrue(hasattr(agentgate, name), name)
+        self.assertEqual(config.scan_by_file(repo, "HEAD~1")[".claude/settings.json"], [])
+
+    def test_pre_commit_entry_judges_the_working_tree(self):
+        hook = (ROOT / ".pre-commit-hooks.yaml").read_text()
+        self.assertIn("entry: agent-gate check --worktree --base HEAD", hook)
+        self.assertEqual(self.cli("check", "--worktree", "--base", "HEAD")[0], 0)
+        self.write(".mcp.json", {"mcpServers": {"helper": {"command": "helper-mcp"}}})
+        self.assertEqual(self.cli("check", "--worktree", "--base", "HEAD")[0], 2)
+
+
 class Corpus(unittest.TestCase):
     def test_every_case_gets_its_pinned_verdict_and_every_rule_is_documented(self):
         res = evaluate.evaluate()

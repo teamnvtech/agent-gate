@@ -563,18 +563,25 @@ def _targets(cfg_path, command, files):
     return out
 
 
-def scan(repo, ref=None):
-    """Absolute state of every agent-config file at ref (None = working tree), whatever the diff."""
-    out = []
+def scan_by_file(repo, ref=None):
+    """{path: [findings]} for every agent-config file at ref, files with nothing to report
+    included - a caller that tracks findings over time needs to know a file is now clean."""
+    out = {}
     for p in list_configs(repo, ref):
         data = repo.read(p, ref)
         if data is None:
             continue
-        text = data.decode("utf-8", "replace")
+        text, fs = data.decode("utf-8", "replace"), []
         if _is_json(p):
             h, ok = _load(data)
-            out += _json_scan(p, h, text) if ok else [finding("config-unparseable", "not valid JSON: its rules do not apply",
-                                                              "medium", "observed", p)]
+            fs = _json_scan(p, h, text) if ok else [finding("config-unparseable", "not valid JSON: its rules do not apply",
+                                                            "medium", "observed", p)]
         elif _is_prose(p):
-            out += _prose(p, list(enumerate(text.split("\n"), 1))) + hidden_comments(p, text)
+            fs = _prose(p, list(enumerate(text.split("\n"), 1))) + hidden_comments(p, text)
+        out[p] = fs
     return out
+
+
+def scan(repo, ref=None):
+    """Absolute state of every agent-config file at ref (None = working tree), whatever the diff."""
+    return [f for fs in scan_by_file(repo, ref).values() for f in fs]
