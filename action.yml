@@ -1,0 +1,20 @@
+name: agent-gate
+description: Block a pull request that widens what coding agents may do, until a named person approves it.
+inputs:
+  base:
+    description: Revision to compare against. Leave empty on pull requests.
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        AGENT_GATE_BASE: ${{ inputs.base }}
+        PYTHONPATH: ${{ github.action_path }}
+      run: |
+        if [ -n "$AGENT_GATE_BASE" ]; then
+          python3 -m agentgate check --base "$AGENT_GATE_BASE"
+        else
+          python3 -m agentgate check
+        fi

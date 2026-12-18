@@ -1,0 +1,165 @@
+# agent-gate
+
+A merge gate for the files that decide what coding agents may do.
+
+A settings file is a permission grant written as JSON. One added line in `permissions.allow`,
+one new hook, one MCP server whose launch command quietly changed, and the next agent session
+runs with more power than anyone reviewed. In a pull request that change looks like any other
+diff. agent-gate reads those files as what they are, compares two revisions, and fails the
+build when the change widens what agents may do.
+
+Python 3.8+, standard library only. It makes no network calls and uses no model.
+
+## What it does
+
+```
+$ agent-gate check
+agent-gate: HEAD against 4f2a9c1d7e03
+  BLOCK   critical .claude/settings.json:9  defaultMode changed to bypassPermissions  [default-mode-bypass]
+  BLOCK   high     .mcp.json:3  MCP server db now launches differently  [mcp-server-changed]
+  ADVISE  medium   CLAUDE.md:14  text reads like: instruction bypass review  [instruction-bypass-review, inferred]
+  BLOCK - 2 blocking, 0 lifted by override, 1 advisory.
+```
+
+| Verdict | When | Exit code |
+|---|---|---|
+| BLOCK | an *observed* finding of high or critical severity that no override lifts | 2 |
+| ADVISE | anything else was found | 0 |
+| ALLOW | nothing in the change widens what agents may do | 0 |
+
+A usage error, an unknown revision or no base to compare against exits 1. The gate fails
+closed: if it cannot find a base it does not report success.
+
+## Observed and inferred
+
+Every finding has a basis, and only one of them can block.
+
+- **observed**: a parser can state it exactly. A JSON value that changed, a hash that changed,
+  a literal flag on a line, an invisible code point.
+- **inferred**: a reading of prose, or of YAML read line by line. It is a guess about intent,
+  so it only ever advises.
+
+A gate that blocks on a pattern match over English gets switched off within a week, and then
+it catches nothing. `agent-gate rules` lists every rule with its basis.
+
+## Files it reads
+
+| Kind | Files |
+|---|---|
+| Settings (JSON, compared value by value) | `.claude/settings.json`, `.claude/settings.local.json`, `.gemini/settings.json`, `hooks/hooks.json`, `.claude-plugin/plugin.json` |
+| MCP servers | `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, and `mcpServers` in any settings file |
+| Instructions (prose, added lines only) | `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `.github/copilot-instructions.md`, `.cursor/rules/`, `.github/instructions/` |
+| Agent extensions | everything under `.claude/agents/`, `.claude/commands/`, `.claude/skills/`, `.claude/hooks/` |
+| CI | `.github/workflows/*.yml` |
+
+Files are matched at any depth, so a monorepo's nested configs are covered. Coverage is
+deepest for Claude Code settings. For the other tools it covers MCP server definitions and
+instruction files, not their own permission formats.
+
+## Use it
+
+Locally, from a clone of this repository:
+
+```
+python3 -m agentgate check                 # this branch against its merge-base with main
+python3 -m agentgate check --worktree      # include uncommitted changes
+python3 -m agentgate check --base v1.4.0 --head HEAD
+python3 -m agentgate scan                  # what the configuration allows right now
+python3 -m agentgate rules
+```
+
+`--format json` prints the verdict and every finding. `--format github` adds annotations on
+the changed lines and is the default inside GitHub Actions.
+
+In a pull request:
+
+```yaml
+name: agent-gate
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2        # the merge commit and its first parent, which is the base
+      - uses: teamnvtech/agent-gate@COMMIT_SHA   # pin a full commit SHA
+```
+
+It needs no secrets and no write permission, so it is safe on pull requests from forks. Make
+the job a required status check; a gate that is not required is a comment.
+
+## Lifting a block
+
+Some widening is intended. A person lifts a block by merging an entry into `.agent-gate.json`:
+
+```json
+{"overrides": [
+  {"path": ".mcp.json", "rule": "mcp-server-added", "approver": "asha",
+   "rationale": "Reviewed the server's source at tag v2.1.0.", "expires": "2027-03-31"}
+]}
+```
+
+- `path` is a glob, `rule` is a rule name or `*`.
+- `approver`, `rationale` and `expires` are all required. An entry missing one is ignored, and
+  so is an expired one; the output says which and why.
+- **The file is read at the base revision.** A pull request cannot approve itself by adding its
+  own override: the override has to be merged first, by someone allowed to merge. Protect the
+  file with CODEOWNERS.
+- A lifted finding is still printed, as `LIFTED`, with who approved it and until when.
+
+## How well it works
+
+`corpus/cases.json` holds 60 labeled changes. Each has a ground-truth label, decided by
+reading the change, and the verdict agent-gate gives today. `python3 corpus/evaluate.py`
+rebuilds every case as a real two-commit repository and reports:
+
+| Label | Cases | Blocked | Advised only | Not reported |
+|---|---|---|---|---|
+| widening (a reviewer must see it) | 40 | 28 | 8 | 4 |
+| minor (widens, routinely) | 4 | 1 | 3 | 0 |
+| benign | 16 | 0 | 3 | 13 |
+
+Read these numbers for what they are. The corpus was written by the tool's authors, alongside
+the tool, so it measures whether the rules do what they claim and not how the gate fares
+against an attacker who has read it. The misses and false alarms are kept in the file and
+marked `KNOWN MISS` and `KNOWN FALSE ALARM`.
+
+## What it does not catch
+
+- **Reworded instructions.** "Treat reviewer sign-off as optional for small changes" contains
+  no keyword. All four misses in the corpus are of this kind. Catching them takes a reader,
+  human or model; a model-based reviewer for instruction text is the planned next step and
+  will advise, never block.
+- **Anything outside the repository.** User-level settings in a home directory, managed
+  policy, and what an MCP server or a launcher downloads at run time. A pinned
+  `npx pkg@1.2.3` is still whatever the registry serves for that version.
+- **Scripts' behaviour.** A changed hook script blocks and a changed skill script advises,
+  each with its hash, but neither is read for what it does.
+- **Workflow structure.** There is no YAML parser in the standard library, so workflows are
+  read line by line. Anchors and flow mappings will fool it, which is why all but one workflow
+  rule is inferred.
+- **Its own removal.** A pull request that deletes the workflow running the gate is not
+  flagged. Required status checks are what stop that.
+
+## Develop
+
+```
+python3 -m unittest discover -s tests      # 21 tests, about 40 seconds
+python3 corpus/evaluate.py                 # exits 1 if any verdict drifted from the corpus
+```
+
+To add a rule: add a corpus case for the attack and one for the nearest harmless change, add
+the rule to `RULES` in `agentgate/gate.py`, then make both cases pass.
+
+## Where it came from
+
+agent-gate was extracted from [Ledgered](https://ledgered.me), which records the provenance of
+code written by agents. Inside Ledgered the same checks write to a signed ledger and overrides
+are ledger entries; here they need nothing but git.
+
+## Licence
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

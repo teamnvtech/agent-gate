@@ -1,0 +1,22 @@
+# The tests, the corpus, and the gate run on itself. No secret is used.
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - run: python3 -m unittest discover -s tests
+      - run: python3 corpus/evaluate.py
+      - if: github.event_name == 'pull_request'
+        uses: ./
